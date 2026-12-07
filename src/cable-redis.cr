@@ -80,30 +80,38 @@ module Cable
     # backend death (Redis restart, network blip, idle reap) does not permanently
     # kill message dispatch — see cable-cr/cable#105.
     def open_subscribe_connection(channel)
+      resume = false
       loop do
         begin
-          # Replay any tracked subscriptions onto the (possibly fresh) connection
-          # once the pubsub block has actually entered subscribe mode. The spawned
-          # fiber runs while the main fiber is blocked waiting for messages.
-          spawn(name: "Cable::RedisBackend - replay subscriptions") { replay_tracked_subscriptions }
-
-          redis_subscribe.subscribe(channel) do |subscription|
-            subscription.on_message do |sub_channel, message|
-              if sub_channel == Cable::INTERNAL[:channel] && message == "ping"
-                Cable::Logger.debug { "Cable::Server#subscribe -> PONG" }
-              elsif sub_channel == Cable::INTERNAL[:channel] && message == "debug"
-                Cable.server.debug
-              else
-                Cable.server.fiber_channel.send({sub_channel, message})
-                Cable::Logger.debug { "Cable::Server#subscribe channel:#{sub_channel} message:#{message}" }
-              end
-            end
+          if resume
+            # Pick up reading where the error reply left off. Nothing is sent,
+            # so this can't loop on a command the server keeps refusing.
+            resume = false
+            subscription = Redis::Subscription.new(redis_subscribe)
+            dispatch(subscription)
+            subscription.call
+          else
+            # Replay any tracked subscriptions onto the (possibly fresh) connection
+            # once the pubsub block has actually entered subscribe mode. The spawned
+            # fiber runs while the main fiber is blocked waiting for messages.
+            spawn(name: "Cable::RedisBackend - replay subscriptions") { replay_tracked_subscriptions }
+            redis_subscribe.subscribe(channel) { |subscription| dispatch(subscription) }
           end
           # Falling through here means the subscribe block returned without
           # raising. jgaskins/redis exits its read loop cleanly when `read?`
           # returns nil — which is what `CLIENT KILL TYPE pubsub` and other
           # server-side disconnects look like — so we must treat a clean
           # return as a reconnect signal, not as success.
+        rescue e : Redis::Error
+          # An error reply (an ACL refusal, or a proxy or throttling error on a
+          # managed Redis) answers one command; the connection is still good.
+          # Keep reading on it, so a refused channel can't stop delivery for
+          # every other channel on this connection.
+          Cable::Logger.error(exception: e) { "Cable::RedisBackend subscribe connection got an error reply" }
+          Cable.settings.on_error.call(e, "Cable::RedisBackend#open_subscribe_connection (error reply)", nil)
+          break if @shutting_down
+          resume = true
+          next
         rescue e : IO::Error | Socket::Error
           Cable::Logger.error(exception: e) { "Cable::RedisBackend subscribe loop crashed" }
           Cable.settings.on_error.call(e, "Cable::RedisBackend#open_subscribe_connection (reconnecting)", nil)
@@ -168,6 +176,19 @@ module Cable
     def ping_publish_connection
       result = redis_publish.run({"ping"})
       Cable::Logger.debug { "Cable::BackendPinger.ping_publish_connection -> #{result}" }
+    end
+
+    private def dispatch(subscription : Redis::Subscription)
+      subscription.on_message do |sub_channel, message|
+        if sub_channel == Cable::INTERNAL[:channel] && message == "ping"
+          Cable::Logger.debug { "Cable::Server#subscribe -> PONG" }
+        elsif sub_channel == Cable::INTERNAL[:channel] && message == "debug"
+          Cable.server.debug
+        else
+          Cable.server.fiber_channel.send({sub_channel, message})
+          Cable::Logger.debug { "Cable::Server#subscribe channel:#{sub_channel} message:#{message}" }
+        end
+      end
     end
 
     private def replay_tracked_subscriptions

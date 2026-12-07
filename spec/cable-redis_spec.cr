@@ -121,6 +121,36 @@ describe Cable::RedisBackend do
       end
     end
 
+    # An error reply on the subscribe connection (here an ACL NOPERM for one
+    # channel; on a managed Redis it could be a proxy or throttling error) used
+    # to raise Redis::Error out of the subscribe fiber and end it, so nothing was
+    # delivered again until a restart.
+    it "keeps delivering after an error reply on the subscribe connection" do
+      admin = Redis::Connection.new(URI.parse(Cable.settings.url))
+      begin
+        admin.run({"ACL", "SETUSER", "default", "resetchannels", "&chat_1", "&#{Cable::INTERNAL[:channel]}"})
+
+        connect do |connection, socket|
+          connection.receive({"command" => "subscribe", "identifier" => {channel: "ChatChannel", room: "1"}.to_json}.to_json)
+          sleep 200.milliseconds
+
+          # Redis refuses these channels, answering each SUBSCRIBE with an error.
+          # Each error must not pause delivery, so this waits less than one backoff.
+          %w[2 3 4].each do |room|
+            connection.receive({"command" => "subscribe", "identifier" => {channel: "ChatChannel", room: room}.to_json}.to_json)
+          end
+          sleep 300.milliseconds
+
+          Cable.server.publish(channel: "chat_1", message: %({"foo": "after-error-reply"}))
+          sleep 500.milliseconds
+          socket.messages.any?(&.includes?("after-error-reply")).should be_true
+        end
+      ensure
+        admin.run({"ACL", "SETUSER", "default", "allchannels"})
+        admin.close
+      end
+    end
+
     it "delivers on a fresh server without a reconnect" do
       Cable.restart
 
