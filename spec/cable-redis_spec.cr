@@ -163,6 +163,88 @@ describe Cable::RedisBackend do
         socket.messages.any?(&.includes?("first-message")).should be_true
       end
     end
+
+    it "reconnects when the subscribe connection goes silent without an error" do
+      real_url = Cable.settings.url
+      real_interval = Cable.settings.backend_ping_interval
+      target = URI.parse(real_url)
+      proxy = StallingProxy.new(target.host || "localhost", target.port || 6379)
+      direct = Redis::Client.new(target)
+      begin
+        Cable.settings.url = "redis://127.0.0.1:#{proxy.port}"
+        Cable.settings.backend_ping_interval = 200.milliseconds
+        Cable.restart
+
+        connect do |connection, socket|
+          connection.receive({"command" => "subscribe", "identifier" => {channel: "ChatChannel", room: "1"}.to_json}.to_json)
+          sleep 200.milliseconds
+          direct.publish("chat_1", %({"foo": "before-stall"}))
+          sleep 200.milliseconds
+          socket.messages.any?(&.includes?("before-stall")).should be_true
+
+          # The connection stays open but nothing gets through, and no error is raised.
+          proxy.stall!
+          direct.publish("chat_1", %({"foo": "during-stall"}))
+
+          # Silence limit (3 x 200ms), one watchdog tick, the reconnect backoff, replay.
+          sleep(Cable::RedisBackend::SUBSCRIBE_RECONNECT_BACKOFF + 1.5.seconds)
+
+          direct.publish("chat_1", %({"foo": "after-stall"}))
+          sleep 500.milliseconds
+          socket.messages.any?(&.includes?("during-stall")).should be_false
+          socket.messages.any?(&.includes?("after-stall")).should be_true
+        end
+      ensure
+        Cable.settings.url = real_url
+        Cable.settings.backend_ping_interval = real_interval
+        direct.close
+        proxy.close
+        Cable.restart
+      end
+    end
+  end
+end
+
+# Forwards TCP to Redis. stall! freezes every connection open at that moment:
+# bytes are read and dropped, and nothing is closed. New connections work.
+private class StallingProxy
+  getter port : Int32
+  @generation = 0
+
+  def initialize(@host : String, @target_port : Int32)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.local_address.port
+    spawn { accept_loop }
+  end
+
+  def stall!
+    @generation += 1
+  end
+
+  def close
+    @server.close
+  end
+
+  private def accept_loop
+    while client = @server.accept?
+      upstream = TCPSocket.new(@host, @target_port)
+      generation = @generation
+      spawn { pipe(client, upstream, generation) }
+      spawn { pipe(upstream, client, generation) }
+    end
+  end
+
+  private def pipe(from : TCPSocket, to : TCPSocket, generation : Int32)
+    buffer = Bytes.new(4096)
+    while (count = from.read(buffer)) > 0
+      next unless generation == @generation
+      to.write(buffer[0, count])
+      to.flush
+    end
+  rescue IO::Error
+  ensure
+    from.close rescue nil
+    to.close rescue nil
   end
 end
 

@@ -9,6 +9,25 @@ module Cable
     # the pubsub block loop crashes (see cable-cr/cable#105).
     SUBSCRIBE_RECONNECT_BACKOFF = 1.second
 
+    # How many ping intervals the subscribe connection may go without receiving
+    # anything before the watchdog treats it as dead.
+    SUBSCRIBE_SILENCE_LIMIT = 3
+
+    # Time.monotonic is deprecated from Crystal 1.19 in favour of Time.instant.
+    {% if compare_versions(Crystal::VERSION, "1.19.0") >= 0 %}
+      alias MonotonicTime = Time::Instant
+
+      def self.now : MonotonicTime
+        Time.instant
+      end
+    {% else %}
+      alias MonotonicTime = Time::Span
+
+      def self.now : MonotonicTime
+        Time.monotonic
+      end
+    {% end %}
+
     register "redis"  # redis://
     register "rediss" # rediss://
 
@@ -49,6 +68,17 @@ module Cable
     # so a clean shutdown does not get interpreted as a transient failure.
     @shutting_down : Bool = false
 
+    # The subscribe watchdog. A connection can stay open at the TCP level, and
+    # keep answering keepalives, while nothing is delivered on it any more (seen
+    # behind ElastiCache Serverless's endpoint). No error is ever raised, so the
+    # reconnect loop never runs. The watchdog publishes a probe every
+    # backend_ping_interval and reconnects when nothing has arrived for
+    # SUBSCRIBE_SILENCE_LIMIT intervals.
+    @last_received_at : MonotonicTime = RedisBackend.now
+    @watchdog_started : Bool = false
+    @probe_pending : Bool = false
+    @probe_connection : Redis::Connection?
+
     # connection management
     def subscribe_connection : Redis::Connection
       redis_subscribe
@@ -60,6 +90,7 @@ module Cable
 
     def close_subscribe_connection
       @shutting_down = true
+      reset_probe_connection
       @redis_subscribe.try do |connection|
         connection.unsubscribe
         connection.close
@@ -80,6 +111,7 @@ module Cable
     # backend death (Redis restart, network blip, idle reap) does not permanently
     # kill message dispatch — see cable-cr/cable#105.
     def open_subscribe_connection(channel)
+      start_watchdog
       resume = false
       loop do
         begin
@@ -95,6 +127,7 @@ module Cable
             # once the pubsub block has actually entered subscribe mode. The spawned
             # fiber runs while the main fiber is blocked waiting for messages.
             spawn(name: "Cable::RedisBackend - replay subscriptions") { replay_tracked_subscriptions }
+            @last_received_at = RedisBackend.now
             redis_subscribe.subscribe(channel) { |subscription| dispatch(subscription) }
           end
           # Falling through here means the subscribe block returned without
@@ -180,6 +213,7 @@ module Cable
 
     private def dispatch(subscription : Redis::Subscription)
       subscription.on_message do |sub_channel, message|
+        @last_received_at = RedisBackend.now
         if sub_channel == Cable::INTERNAL[:channel] && message == "ping"
           Cable::Logger.debug { "Cable::Server#subscribe -> PONG" }
         elsif sub_channel == Cable::INTERNAL[:channel] && message == "debug"
@@ -189,6 +223,53 @@ module Cable
           Cable::Logger.debug { "Cable::Server#subscribe channel:#{sub_channel} message:#{message}" }
         end
       end
+    end
+
+    private def start_watchdog
+      return if @watchdog_started
+      @watchdog_started = true
+      spawn(name: "Cable::RedisBackend - subscribe watchdog") do
+        until @shutting_down
+          sleep Cable.settings.backend_ping_interval
+          break if @shutting_down
+          check_subscribe_connection
+        end
+      end
+    end
+
+    private def check_subscribe_connection
+      silent_for = RedisBackend.now - @last_received_at
+      if silent_for > Cable.settings.backend_ping_interval * SUBSCRIBE_SILENCE_LIMIT
+        Cable::Logger.warn { "Cable::RedisBackend subscribe connection silent for #{silent_for.total_seconds.round(1)}s; reconnecting" }
+        @last_received_at = RedisBackend.now
+        # Closing the socket makes the blocked read fail, which sends the
+        # subscribe loop down its normal reconnect path.
+        @redis_subscribe.try(&.close)
+        reset_probe_connection
+      end
+      probe_subscribe_connection
+    end
+
+    # On its own connection and in its own fiber: a publish that hangs on a dead
+    # connection can't stop the silence check, and closing that connection on a
+    # reconnect frees it.
+    private def probe_subscribe_connection
+      return if @probe_pending
+      @probe_pending = true
+      spawn(name: "Cable::RedisBackend - subscribe probe") do
+        connection = @probe_connection ||= Redis::Connection.new(URI.parse(Cable.settings.url))
+        connection.publish(Cable::INTERNAL[:channel], "ping")
+      rescue e : IO::Error | Socket::Error | Redis::Error
+        Cable::Logger.debug { "Cable::RedisBackend subscribe probe failed: #{e.message}" }
+        reset_probe_connection
+      ensure
+        @probe_pending = false
+      end
+    end
+
+    private def reset_probe_connection
+      @probe_connection.try(&.close)
+      @probe_connection = nil
     end
 
     private def replay_tracked_subscriptions
